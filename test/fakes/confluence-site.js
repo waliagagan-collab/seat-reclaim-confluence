@@ -18,8 +18,10 @@ export function makeSite() {
     lastCreated: {},
     // accountId -> content the person once contributed to that someone changed in the window.
     contributed: {},
-    // Content the activity sweep returns.
+    // Content the activity sweep returns. With `sweepPageSize` set it comes in
+    // pages of that size, each linking to the next; without, in one page.
     sweep: [],
+    sweepPageSize: null,
     // The next answers for a call, by "<METHOD> <path start>": a list of
     // { status, body, headers } used once each, before the normal answer.
     once: {},
@@ -112,6 +114,11 @@ export function makeSite() {
         }
         const contributed = cql.match(/^contributor = "([^"]+)"/);
         if (contributed) return { body: { results: site.contributed[contributed[1]] ?? [], _links: {} } };
+        if (site.sweepPageSize) {
+          const start = Number(q.get('start') ?? 0);
+          const end = start + site.sweepPageSize;
+          return { body: { results: site.sweep.slice(start, end), _links: end < site.sweep.length ? { next: `/rest/api/content/search?start=${end}` } : {} } };
+        }
         return { body: { results: site.sweep, _links: {} } };
       }
       if (p.startsWith('/wiki/api/v2/') && p.endsWith('/versions')) {

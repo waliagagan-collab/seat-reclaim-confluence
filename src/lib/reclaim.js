@@ -1,5 +1,7 @@
 import api, { route } from '@forge/api';
 import { fetchUserGroups } from './confluence.js';
+import { isQuotaRefusal, quotaFrom, spend } from './hourly-limit.js';
+import { quotaChangeMessage } from './limit.js';
 
 /**
  * Reclaiming a Confluence seat means taking the user out of every group that
@@ -214,16 +216,34 @@ async function bodyOf(res) {
 }
 
 /** The user's groups right now, read as the admin: [{ id, name }]. Throws with a clear message. */
-export const fetchUserGroupsLive = (accountId) => fetchUserGroups(accountId, { asUser: true });
+export const fetchUserGroupsLive = (accountId, run = null) => fetchUserGroups(accountId, { asUser: true, run });
 
 const retryAfterOf = (res) => Math.max(1, Number(res.headers?.get?.('Retry-After')) || 5);
+
+/**
+ * A group change's answer goes to the hourly-limit kit like every read's
+ * (see getJson in confluence.js): it is counted (a write costs 1) and what
+ * Confluence says about its hourly pool is noted. Answers whether the answer
+ * is the hourly limit, and until when.
+ */
+function hear(run, res, method) {
+  if (res.status !== 429) spend(run, '/wiki/rest/api/group/userByGroupId', method, null);
+  try {
+    run?.signal(res);
+  } catch {
+    // The hourly limit: noted for the site's count, and handled by the caller.
+  }
+  return res.status === 429 && isQuotaRefusal(res) ? quotaFrom(res, Date.now()).until : null;
+}
 
 /**
  * Remove one user from the planned groups. Returns per-group results. When
  * Confluence asks for a pause (429) the remaining groups are not tried; each
  * is returned as not done, with `rateLimited` and the wait it asked for.
+ * When the 429 is Confluence's hourly limit they carry `quota` and `until`
+ * instead of a wait: asking again before then cannot help.
  */
-export async function removeFromGroups(accountId, groups) {
+export async function removeFromGroups(accountId, groups, run = null) {
   const results = [];
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i];
@@ -241,10 +261,13 @@ export async function removeFromGroups(accountId, groups) {
       results.push({ groupId: g.groupId, name: g.name, products: g.products, ok: false, unknown: true, error: NO_REPLY_MESSAGE });
       continue;
     }
+    const until = hear(run, res, 'DELETE');
     if (res.status === 429) {
-      const retryAfter = retryAfterOf(res);
+      const limit = until
+        ? { quota: true, until, error: quotaChangeMessage(until - Date.now()) }
+        : { retryAfter: retryAfterOf(res), error: RATE_LIMITED_MESSAGE };
       for (const rest of groups.slice(i)) {
-        results.push({ groupId: rest.groupId, name: rest.name, products: rest.products, ok: false, rateLimited: true, retryAfter, error: RATE_LIMITED_MESSAGE });
+        results.push({ groupId: rest.groupId, name: rest.name, products: rest.products, ok: false, rateLimited: true, ...limit });
       }
       break;
     }
@@ -262,10 +285,16 @@ export async function removeFromGroups(accountId, groups) {
   return results;
 }
 
-/** Put one user back in the groups a reclaim removed. Returns per-group results. */
-export async function addToGroups(accountId, groups) {
+/**
+ * Put one user back in the groups a reclaim removed. Returns per-group
+ * results. Undo is never held back by the app's own share: it gives people
+ * their access back. When Confluence's hourly limit refuses a group, the
+ * groups after it are not tried either, and each says when to try again.
+ */
+export async function addToGroups(accountId, groups, run = null) {
   const results = [];
-  for (const g of groups) {
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
     let res;
     try {
       res = await api
@@ -278,6 +307,12 @@ export async function addToGroups(accountId, groups) {
     } catch {
       results.push({ groupId: g.groupId, name: g.name, ok: false, unknown: true, error: NO_REPLY_MESSAGE });
       continue;
+    }
+    const until = hear(run, res, 'POST');
+    if (until) {
+      const error = quotaChangeMessage(until - Date.now());
+      for (const rest of groups.slice(i)) results.push({ groupId: rest.groupId, name: rest.name, ok: false, quota: true, until, error });
+      break;
     }
     const body = res.ok ? null : await bodyOf(res);
     const ok = res.ok || alreadyMember(res.status, body);

@@ -447,6 +447,40 @@ export const markActionStarted = () => kvs.set(ACTION_KEY, { at: new Date().toIS
 export const getActionStarted = () => kvs.get(ACTION_KEY);
 
 // ---------------------------------------------------------------------------
+// Confluence's hourly limit (lib/hourly-limit.js keeps these two records):
+// the points this site spent in the current clock hour, and an administrator
+// check that passed, kept for two minutes under a hash of the account ID.
+// Neither holds an account ID. The kit is handed this store, and it can write
+// nothing else.
+// ---------------------------------------------------------------------------
+
+export const LIMIT_SPENT_KEY = 'hourly-limit:spent';
+const limitAdminKey = (id) => `hourly-limit:admin:${id}`;
+const isLimitKey = (key) => key === LIMIT_SPENT_KEY || String(key).startsWith(limitAdminKey(''));
+
+/**
+ * `st` for lib/hourly-limit.js. Not tried again on a failure: the kit treats
+ * a storage call that fails as "nothing counted" or "ask Confluence again".
+ */
+export const limitStore = {
+  get: (key) => (isLimitKey(key) ? forgeKvs.get(key) : Promise.reject(new Error(`not a limit record: ${key}`))),
+  set: (key, value, options) =>
+    isLimitKey(key) ? forgeKvs.set(key, value, options?.ttl ? { ttl: options.ttl } : undefined) : Promise.reject(new Error(`not a limit record: ${key}`)),
+};
+
+// ---------------------------------------------------------------------------
+// The groups that grant Confluence, as a reclaim read them a moment ago. A
+// reclaim runs in batches of three, and each batch would otherwise read the
+// three group lists again. Group IDs and names only, no account ID.
+// ---------------------------------------------------------------------------
+
+const RECLAIM_GROUPS_KEY = 'reclaim:groups';
+
+export const getReclaimGroups = () => kvs.get(RECLAIM_GROUPS_KEY);
+export const setReclaimGroups = (access) =>
+  kvs.set(RECLAIM_GROUPS_KEY, { at: new Date(Date.now()).toISOString(), groupsMeta: access.groupsMeta, source: access.source });
+
+// ---------------------------------------------------------------------------
 // Settings: the yearly price of one Confluence seat. Numbers only.
 // ---------------------------------------------------------------------------
 

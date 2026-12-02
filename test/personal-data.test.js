@@ -122,6 +122,9 @@ const KEYS = {
   'log:latest:{s}': 'source', // the latest action on each person, or why the last try changed nothing
   'action:started': 'none', // when a reclaim, an undo, a re-check or a protect last started
   settings: 'none', // the seat price, the day the review request was closed
+  'hourly-limit:spent': 'none', // points spent on Confluence this clock hour
+  'hourly-limit:admin:{id}': 'none', // a passed administrator check, two minutes, under a hash of the account ID
+  'reclaim:groups': 'none', // the groups that grant Confluence, as a reclaim read them a moment ago
 };
 const sample = (pattern) => pattern.replace('{run}', '1762000000000').replace('{id}', '1762000000000-abc123').replace(/\{\w+\}/g, '3');
 const patternOf = (key) =>

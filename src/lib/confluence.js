@@ -1,4 +1,5 @@
 import api, { route } from '@forge/api';
+import { isQuotaRefusal, quotaFrom, QuotaError, mustWait, spend } from './hourly-limit.js';
 
 /**
  * Every Confluence read the app makes, and every rule about what counts as
@@ -58,8 +59,19 @@ function explain(status, body, path) {
  * nothing to the app while listing every user to the admin), so everything
  * about WHO holds a seat is read as the admin, from resolvers. Content is
  * read as the app, from the background worker, where no user context exists.
+ *
+ * Every answer goes to the hourly-limit kit (lib/hourly-limit.js). `run` is
+ * the meter of the work this read belongs to: it is checked for room before
+ * the request (`most`: the most the request can cost), counts what it cost,
+ * and hears what Confluence says about its hourly pool. A page's own reads (a
+ * 'screen' run) are counted but never refused for the share. A 429 that is
+ * the hourly limit is thrown as a QuotaError and never asked again here:
+ * asking again before the hour turns cannot help, so the caller saves its
+ * place and waits. A short "slow down" 429 is thrown with `rateLimited` and
+ * `retryAfter`, as before.
  */
-async function getJson(path, { asUser = false } = {}) {
+async function getJson(path, { asUser = false, run = null, most = 1 } = {}) {
+  if (run && run.kind !== 'screen') run.check(Date.now, most);
   let res;
   try {
     const ctx = asUser ? api.asUser() : api.asApp();
@@ -71,12 +83,18 @@ async function getJson(path, { asUser = false } = {}) {
   }
 
   if (res.status === 429) {
+    if (isQuotaRefusal(res)) {
+      run?.signal(res); // throws the QuotaError, and notes the refusal for the site's count
+      throw new QuotaError(quotaFrom(res, Date.now()).until);
+    }
     const err = new Error('Rate limited by Confluence');
     err.rateLimited = true;
     err.retryAfter = Math.max(1, Number(res.headers.get('Retry-After')) || 5);
     throw err;
   }
+  run?.signal(res);
   if (!res.ok) {
+    spend(run, path, 'GET', null); // an answer that is not a 429 is taken to cost its 1
     let body = null;
     try {
       body = await res.json();
@@ -89,10 +107,18 @@ async function getJson(path, { asUser = false } = {}) {
     err.retryable = res.status >= 500;
     throw err;
   }
-  return res.json();
+  const data = await res.json();
+  spend(run, path, 'GET', data);
+  return data;
 }
 
-const searchContent = (params) => getJson(route`/wiki/rest/api/content/search?${params}`);
+// The most a request can cost, as Atlassian counts it (see costOf in
+// lib/hourly-limit.js): 1, plus 1 for each object asked for, or 2 for each
+// user or group.
+const mostFor = (limit, identity = false) => 1 + Number(limit) * (identity ? 2 : 1);
+
+const searchContent = (params, run = null) =>
+  getJson(route`/wiki/rest/api/content/search?${params}`, { run, most: mostFor(params.get('limit') ?? 25) });
 
 // ---------------------------------------------------------------------------
 // Who holds a seat
@@ -130,10 +156,13 @@ const USER_PAGE = 200;
  */
 export const isLastPage = (body, count, limit) => count === 0 || (!body?._links?.next && count < limit);
 
+/** The most one page of the user listing can cost: the search, then the profiles of everyone on it. */
+export const USER_PAGE_POINTS = mostFor(USER_PAGE, true) + Math.ceil(USER_PAGE / 50) * mostFor(50, true);
+
 /** One page of the site's users, by offset. */
-export async function fetchUserPage(start) {
+export async function fetchUserPage(start, run = null) {
   const params = searchParams({ cql: 'type = user', start, limit: USER_PAGE, expand: 'operations' });
-  const body = await getJson(route`/wiki/rest/api/search/user?${params}`, { asUser: true });
+  const body = await getJson(route`/wiki/rest/api/search/user?${params}`, { asUser: true, run, most: mostFor(USER_PAGE, true) });
   const results = body?.results ?? [];
   const total = Number.isFinite(body?.totalSize) ? body.totalSize : null;
   return {
@@ -156,15 +185,19 @@ const BULK_CONCURRENCY = 5;
  * at read time, never stored), plus the two facts the seat count needs —
  * whether the account is still active, and whether it is a guest. Guests do
  * not consume a Confluence licence.
+ *
+ * The user search above does not show either fact in the code or the tests
+ * (filterLicensedUsers reads only the ID, the type and the operations), so
+ * every listed user is still looked up here once more.
  */
-export async function fetchProfiles(accountIds) {
+export async function fetchProfiles(accountIds, run = null) {
   const ids = [...new Set((accountIds ?? []).filter(Boolean))];
   const chunks = [];
   for (let i = 0; i < ids.length; i += BULK_PAGE) chunks.push(ids.slice(i, i + BULK_PAGE));
   const out = {};
   const fetchChunk = async (chunk) => {
     const params = searchParams({ accountId: chunk.join(','), limit: BULK_PAGE });
-    const body = await getJson(route`/wiki/rest/api/user/bulk?${params}`, { asUser: true });
+    const body = await getJson(route`/wiki/rest/api/user/bulk?${params}`, { asUser: true, run, most: mostFor(chunk.length, true) });
     for (const u of body?.results ?? []) {
       if (u?.accountId) out[u.accountId] = normaliseProfile(u);
     }
@@ -249,7 +282,7 @@ export function nextCursor(nextLink) {
 }
 
 /** One page of recently modified content. */
-export async function fetchContentPage(days, cursor, pageSize) {
+export async function fetchContentPage(days, cursor, pageSize, run = null) {
   const params = searchParams({
     cql: buildSweepCql(days),
     limit: pageSize,
@@ -257,7 +290,7 @@ export async function fetchContentPage(days, cursor, pageSize) {
     ...(cursor?.cursor ? { cursor: cursor.cursor } : {}),
     ...(cursor?.start ? { start: cursor.start } : {}),
   });
-  const body = await searchContent(params);
+  const body = await searchContent(params, run);
   const results = body?.results ?? [];
   const next = nextCursor(body?._links?.next);
   return {
@@ -324,28 +357,64 @@ export function scanVersions(results, accountId, since) {
   return sawInWindow ? 'more' : false;
 }
 
+/**
+ * Version lists already read, by page or blog post. The same list answers
+ * every window (the period, 180 and 365 days) and every person who worked
+ * on the page, so it is read once: a scan slice and a reclaim batch each
+ * keep one of these. Only what scanVersions reads is kept (who, and when),
+ * page by page exactly as Confluence handed them out, so an answer from it
+ * is the answer a fresh read gives. The oldest lists go once there are more
+ * than MAX_CACHED_HISTORIES.
+ */
+export const newVersionCache = () => new Map();
+const MAX_CACHED_HISTORIES = 300;
+
+function cachedHistory(versions, key) {
+  if (!versions) return { pages: [] };
+  let entry = versions.get(key);
+  if (!entry) {
+    entry = { pages: [] };
+    versions.set(key, entry);
+    if (versions.size > MAX_CACHED_HISTORIES) versions.delete(versions.keys().next().value);
+  }
+  return entry;
+}
+
 /** Did this user save a version of the item inside the window? true | false | 'unknown' */
-async function userEditedSince(item, accountId, since) {
+async function userEditedSince(item, accountId, since, { run = null, versions = null } = {}) {
   const collection = VERSIONED[item?.type];
   if (historyUnreadable(item)) return 'unknown';
   if (!collection || !item?.id) return false;
-  let cursor = null;
+  const history = cachedHistory(versions, `${collection}/${item.id}`);
   for (let page = 0; page < MAX_VERSION_PAGES; page++) {
-    const params = searchParams({ limit: VERSION_PAGE, sort: '-modified-date', ...(cursor ? { cursor } : {}) });
-    let body;
-    try {
-      body = await getJson(route`/wiki/api/v2/${collection}/${item.id}/versions?${params}`);
-    } catch (err) {
-      // The page was deleted or moved between the search and this read. That
-      // is about one page, not the scan: the app cannot tell whether this
-      // person edited it, and says so.
-      if (err?.status === 404) return 'unknown';
-      throw err;
+    // The page was gone when this list was read before.
+    if (history.goneAt !== undefined && history.goneAt <= page) return 'unknown';
+    let read = history.pages[page];
+    if (!read) {
+      const cursor = page ? history.pages[page - 1].cursor : null;
+      const params = searchParams({ limit: VERSION_PAGE, sort: '-modified-date', ...(cursor ? { cursor } : {}) });
+      let body;
+      try {
+        body = await getJson(route`/wiki/api/v2/${collection}/${item.id}/versions?${params}`, { run, most: mostFor(VERSION_PAGE) });
+      } catch (err) {
+        // The page was deleted or moved between the search and this read. That
+        // is about one page, not the scan: the app cannot tell whether this
+        // person edited it, and says so.
+        if (err?.status === 404) {
+          history.goneAt = page;
+          return 'unknown';
+        }
+        throw err;
+      }
+      read = {
+        results: (body?.results ?? []).map((v) => ({ authorId: v?.authorId, createdAt: v?.createdAt })),
+        cursor: nextCursor(body?._links?.next)?.cursor ?? null,
+      };
+      history.pages[page] = read;
     }
-    const r = scanVersions(body?.results, accountId, since);
+    const r = scanVersions(read.results, accountId, since);
     if (r !== 'more') return r;
-    cursor = nextCursor(body?._links?.next)?.cursor ?? null;
-    if (!cursor) return false;
+    if (!read.cursor) return false;
   }
   return 'unknown';
 }
@@ -355,15 +424,18 @@ async function userEditedSince(item, accountId, since) {
  * the check can examine within budget, or a whiteboard or database someone
  * else changed last, or a page that was gone when its history was read; the
  * caller treats it as active, so a wrong name never reaches the list.
+ * `run`: the meter of the work this check is part of. `versions`: version
+ * lists already read (newVersionCache).
  */
-export async function wasActiveWithin(accountId, days) {
+export async function wasActiveWithin(accountId, days, { run = null, versions = null } = {}) {
   const since = windowStart(days);
 
-  const created = await searchContent(searchParams({ cql: buildCreatedCql(accountId, days), limit: 1 }));
+  const created = await searchContent(searchParams({ cql: buildCreatedCql(accountId, days), limit: 1 }), run);
   if ((created?.results ?? []).length) return true;
 
   const contributed = await searchContent(
-    searchParams({ cql: buildContributedCql(accountId, days), limit: CONTRIB_PAGE, expand: 'version' })
+    searchParams({ cql: buildContributedCql(accountId, days), limit: CONTRIB_PAGE, expand: 'version' }),
+    run
   );
   const items = contributed?.results ?? [];
   if (!items.length) return false;
@@ -372,7 +444,7 @@ export async function wasActiveWithin(accountId, days) {
   // Someone else made the latest edit on every item; walk the histories.
   let unknown = false;
   for (const it of items.slice(0, MAX_VERSION_ITEMS)) {
-    const r = await userEditedSince(it, accountId, since);
+    const r = await userEditedSince(it, accountId, since, { run, versions });
     if (r === true) return true;
     if (r === 'unknown') unknown = true;
   }
@@ -406,16 +478,26 @@ export function classifyDormancy(days, probeResults) {
   };
 }
 
-/** Runs the probes for a candidate the sweep could not vouch for. */
-export async function verifyCandidate(accountId, days) {
-  const first = await wasActiveWithin(accountId, days);
+/**
+ * Runs the probes for a candidate the sweep could not vouch for. `known`
+ * holds the answer of each window already checked ({ days: true | false |
+ * 'unknown' }) and gets each new one as it comes, so work that stopped part
+ * way through a person (Confluence's hourly limit) carries on from the
+ * windows already answered instead of from the start.
+ */
+export async function verifyCandidate(accountId, days, { run = null, versions = null, known = {} } = {}) {
+  const within = async (window) => {
+    if (known[window] === undefined) known[window] = await wasActiveWithin(accountId, window, { run, versions });
+    return known[window];
+  };
+  const first = await within(days);
   if (first === true) return { active: true };
   if (first === 'unknown') return { active: true, unverified: true };
 
   const probeResults = {};
   for (const p of PROBES) {
     if (p <= days) continue;
-    const r = await wasActiveWithin(accountId, p);
+    const r = await within(p);
     probeResults[p] = r !== false; // 'unknown' closes the band conservatively
     if (probeResults[p]) break; // found the band; no need to look wider
   }
@@ -433,7 +515,7 @@ export async function verifyCandidate(accountId, days) {
  * added in an update is only granted when the admin accepts the upgrade, and
  * this is how they find that out.
  */
-export async function diagnose() {
+export async function diagnose(run = null) {
   const results = [];
   const attempt = async (name, scope, fn) => {
     try {
@@ -441,13 +523,15 @@ export async function diagnose() {
       results.push({ name, scope, ok: true });
       return value;
     } catch (err) {
+      // Confluence's hourly limit says nothing about a permission: the check cannot run just now.
+      if (mustWait(err)) throw err;
       results.push({ name, scope, ok: false, status: err?.status ?? null, error: String(err?.message ?? err) });
       return null;
     }
   };
 
   const users = await attempt('List the site\'s licensed users', 'read:content-details:confluence', () =>
-    getJson(route`/wiki/rest/api/search/user?${searchParams({ cql: 'type = user', limit: 5 })}`, { asUser: true })
+    getJson(route`/wiki/rest/api/search/user?${searchParams({ cql: 'type = user', limit: 5 })}`, { asUser: true, run })
   );
   if (users) {
     const n = users?.totalSize ?? users?.size ?? (users?.results ?? []).length;
@@ -456,28 +540,28 @@ export async function diagnose() {
   const firstUser = users?.results?.[0]?.user?.accountId ?? users?.results?.[0]?.accountId ?? null;
   if (firstUser) {
     await attempt('Read user profiles', 'read:confluence-user', () =>
-      getJson(route`/wiki/rest/api/user/bulk?${searchParams({ accountId: firstUser, limit: 1 })}`, { asUser: true })
+      getJson(route`/wiki/rest/api/user/bulk?${searchParams({ accountId: firstUser, limit: 1 })}`, { asUser: true, run })
     );
   } else {
     results.push({ name: 'Read user profiles', scope: 'read:confluence-user', ok: null, note: 'skipped: no user to look up' });
   }
 
   await attempt('List the groups that grant Confluence', 'read:confluence-groups', () =>
-    getJson(route`/wiki/rest/api/group?${searchParams({ accessType: 'user', limit: 5 })}`, { asUser: true })
+    getJson(route`/wiki/rest/api/group?${searchParams({ accessType: 'user', limit: 5 })}`, { asUser: true, run })
   );
   if (firstUser) {
     await attempt("Read a user's groups", 'read:confluence-user', () =>
-      getJson(route`/wiki/rest/api/user/memberof?${searchParams({ accountId: firstUser, limit: 5 })}`, { asUser: true })
+      getJson(route`/wiki/rest/api/user/memberof?${searchParams({ accountId: firstUser, limit: 5 })}`, { asUser: true, run })
     );
   }
 
   const content = await attempt('Search recently modified content', 'search:confluence', () =>
-    searchContent(searchParams({ cql: 'type = page order by lastmodified desc', limit: 1 }))
+    searchContent(searchParams({ cql: 'type = page order by lastmodified desc', limit: 1 }), run)
   );
   const firstPage = content?.results?.[0]?.id ?? null;
   if (firstPage) {
     await attempt('Read a page\'s version history', 'read:page:confluence', () =>
-      getJson(route`/wiki/api/v2/pages/${firstPage}/versions?${searchParams({ limit: 1 })}`)
+      getJson(route`/wiki/api/v2/pages/${firstPage}/versions?${searchParams({ limit: 1 })}`, { run })
     );
   } else {
     results.push({ name: 'Read a page\'s version history', scope: 'read:page:confluence', ok: null, note: 'skipped: the site has no pages yet' });
@@ -541,11 +625,15 @@ export function guessAccessGroups(groups) {
   return meta;
 }
 
-async function fetchGroupPages(params, asUser) {
+async function fetchGroupPages(params, asUser, run) {
   const out = [];
   let start = 0;
   while (out.length < MAX_GROUPS) {
-    const body = await getJson(route`/wiki/rest/api/group?${searchParams({ ...params, start, limit: GROUP_PAGE })}`, { asUser });
+    const body = await getJson(route`/wiki/rest/api/group?${searchParams({ ...params, start, limit: GROUP_PAGE })}`, {
+      asUser,
+      run,
+      most: mostFor(GROUP_PAGE, true),
+    });
     const results = body?.results ?? [];
     out.push(...results);
     // The next page starts where this one ended, however short it was.
@@ -561,25 +649,28 @@ async function fetchGroupPages(params, asUser) {
  * permission filter, 'names' when the app had to fall back to group names.
  * Read as the admin by default: the identity the site answers reliably.
  */
-export async function fetchAccessGroups({ asUser = true } = {}) {
+export async function fetchAccessGroups({ asUser = true, run = null } = {}) {
   const byType = {};
   try {
-    for (const type of ACCESS_TYPES) byType[type] = await fetchGroupPages({ accessType: type }, asUser);
+    for (const type of ACCESS_TYPES) byType[type] = await fetchGroupPages({ accessType: type }, asUser, run);
   } catch (err) {
     if (err.status !== 400) throw err;
     // The permission filter is not understood here: recognise the standard groups by name.
-    return { groupsMeta: guessAccessGroups(await fetchGroupPages({}, asUser)), source: 'names' };
+    return { groupsMeta: guessAccessGroups(await fetchGroupPages({}, asUser, run)), source: 'names' };
   }
   return { groupsMeta: buildGroupsMeta(byType), source: 'permissions' };
 }
 
+/** The most one page of a person's groups can cost. */
+export const USER_GROUPS_POINTS = mostFor(GROUP_PAGE, true);
+
 /** The groups a user is in right now: [{ id, name }]. */
-export async function fetchUserGroups(accountId, { asUser = false } = {}) {
+export async function fetchUserGroups(accountId, { asUser = false, run = null } = {}) {
   const out = [];
   let start = 0;
   while (out.length < MAX_GROUPS) {
     const params = searchParams({ accountId, start, limit: GROUP_PAGE });
-    const body = await getJson(route`/wiki/rest/api/user/memberof?${params}`, { asUser });
+    const body = await getJson(route`/wiki/rest/api/user/memberof?${params}`, { asUser, run, most: USER_GROUPS_POINTS });
     const results = body?.results ?? [];
     out.push(...results.map(normaliseGroup).filter(Boolean));
     if (isLastPage(body, results.length, GROUP_PAGE)) break;
@@ -610,15 +701,19 @@ export function seatHeldInSearch(results, accountId) {
  * "use" for an account that has just lost product access while the directory
  * (and Atlassian's count) already drop it.
  */
-export async function canUseConfluence(accountId, { asUser = true } = {}) {
-  const body = await getJson(route`/wiki/rest/api/search/user?${oneUserParams(accountId)}`, { asUser });
+export async function canUseConfluence(accountId, { asUser = true, run = null } = {}) {
+  const body = await getJson(route`/wiki/rest/api/search/user?${oneUserParams(accountId)}`, { asUser, run, most: ONE_USER_POINTS });
   return seatHeldInSearch(body?.results, accountId);
 }
+
+const ONE_USER_LIMIT = 5;
+/** The most one look-up of a person in the site's user directory can cost. */
+export const ONE_USER_POINTS = mostFor(ONE_USER_LIMIT, true);
 
 const oneUserParams = (accountId) =>
   searchParams({
     cql: `type = user and user.accountid = ${quote(accountId)}`,
-    limit: 5,
+    limit: ONE_USER_LIMIT,
     expand: 'operations',
   });
 
@@ -644,8 +739,8 @@ export function administersInSearch(results, accountId) {
  * directly, or come through a group that grants no Confluence seat, and the
  * groups alone would miss both.
  */
-export async function administersConfluence(accountId, { asUser = true } = {}) {
-  const body = await getJson(route`/wiki/rest/api/search/user?${oneUserParams(accountId)}`, { asUser });
+export async function administersConfluence(accountId, { asUser = true, run = null } = {}) {
+  const body = await getJson(route`/wiki/rest/api/search/user?${oneUserParams(accountId)}`, { asUser, run, most: ONE_USER_POINTS });
   return administersInSearch(body?.results, accountId);
 }
 
@@ -653,15 +748,32 @@ const COUNT_PAGES = 15; // 3,000 accounts; beyond that the count is reported as 
 
 /**
  * How many accounts can use Confluence right now, as the admin, from the same
- * list the scan uses. Shown before and after a reclaim so the admin sees the
- * site's own number move. Bounded, so a very large site gets a partial count
+ * list the scan uses. Shown with a reclaim run's result, so the admin sees the
+ * site's own number. Bounded, so a very large site gets a partial count
  * flagged as such rather than a slow page.
+ *
+ * The search's `totalSize` counts every account it lists, apps and bots
+ * included, which the count leaves out (filterLicensedUsers), so it is not
+ * the count. But one small request for it says how many pages the count
+ * needs: a list longer than COUNT_PAGES pages can only end as a partial
+ * count, which the page does not show, so it is not read at all; and a
+ * count that does not fit in what the run may still spend is left out
+ * (`skipped`) rather than eat the room the reclaim needs.
  */
-export async function countLicensedUsers() {
+export async function countLicensedUsers(run = null) {
+  const probe = await getJson(route`/wiki/rest/api/search/user?${searchParams({ cql: 'type = user', limit: 1 })}`, {
+    asUser: true,
+    run,
+    most: mostFor(1, true),
+  });
+  const total = Number.isFinite(probe?.totalSize) ? probe.totalSize : null;
+  if (total !== null && total > COUNT_PAGES * USER_PAGE) return { count: null, exact: false };
+  const pages = total === null ? COUNT_PAGES : Math.max(1, Math.ceil(total / USER_PAGE));
+  if (run && run.kind !== 'screen' && !run.fits(pages * mostFor(USER_PAGE, true))) return { count: null, exact: false, skipped: true };
   let start = 0;
   let count = 0;
   for (let i = 0; i < COUNT_PAGES; i++) {
-    const page = await fetchUserPage(start);
+    const page = await fetchUserPage(start, run);
     count += page.users.length;
     if (page.isLast) return { count, exact: true };
     start = page.nextStart;

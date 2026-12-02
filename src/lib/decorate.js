@@ -25,9 +25,11 @@ export const currentAction = (action, startedAt) =>
  * beside it, so the page can flip protection on one row without reloading
  * everything. The reclaim resolver enforces the list itself.
  */
-export async function decorate(rows, context) {
+export async function decorate(rows, context, run = null) {
+  // `run`: the page's own reads are counted against the site's hourly count
+  // (lib/limit.js); a name look-up refused by Confluence's hourly limit throws.
   const [people, meta, protectedList, latest] = await Promise.all([
-    fetchProfiles(rows.map((r) => r.accountId)),
+    fetchProfiles(rows.map((r) => r.accountId), run),
     getReportMeta(),
     getProtected(),
     getLatestFor(rows.map((r) => r.accountId)),

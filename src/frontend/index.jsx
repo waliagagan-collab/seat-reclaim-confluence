@@ -104,6 +104,18 @@ const fmtTime = (iso) => (iso ? new Date(iso).toISOString().slice(0, 16).replace
 const join = (xs) => (xs ?? []).join(', ') || '—';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// The status poll reads storage only; every 15 seconds is plenty.
+const POLL_MS = 15_000;
+// A listing call from another tab that started this recently may still be at work.
+const LISTING_CLAIM_MS = 30_000;
+// This tab, so the listing is driven from one tab at a time.
+const TAB = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+/** Why a reclaim run did not get to a person, from a busy answer. */
+const notProcessedLine = (res) => `Nothing was changed for this person. ${res?.error ?? ''}`.trim();
+/** A busy answer that means waiting for the hour, not a few seconds. */
+const longWait = (res) => Boolean(res?.wait) || Number(res?.waitMs) > 60_000;
+
 // ---------------------------------------------------------------------------
 // Inactive users tab
 // ---------------------------------------------------------------------------
@@ -209,10 +221,17 @@ function AuditPanel({ gate, onChanged, version }) {
   const [statusFilter, setStatusFilter] = useState(STATUS_FILTERS[0]);
 
   // Polled on a timer, so a transient failure must not throw into the interval
-  // and must not blank out a report that is already on screen.
+  // and must not blank out a report that is already on screen. Nor must a
+  // busy answer (Confluence could not be asked who you are just now).
+  const [busyNote, setBusyNote] = useState(null);
   const refresh = useCallback(async () => {
     try {
       const res = await invoke('getStatus');
+      if (res?.busy) {
+        setBusyNote(res.error);
+        return null;
+      }
+      setBusyNote(null);
       setStatus(res);
       return res;
     } catch {
@@ -254,14 +273,17 @@ function AuditPanel({ gate, onChanged, version }) {
       return;
     }
     invoke('diagnose')
-      .then((res) => setChecks(res?.checks ?? []))
+      .then((res) => {
+        if (res?.busy) setMessage(res.error);
+        setChecks(res?.checks ?? []);
+      })
       .catch(() => setChecks([]));
   }, [permissionFailure, failedError]);
 
   // Poll only while a scan is actually in flight.
   useEffect(() => {
     if (!running) return undefined;
-    const id = setInterval(refresh, 3000);
+    const id = setInterval(refresh, POLL_MS);
     return () => clearInterval(id);
   }, [running, refresh]);
 
@@ -270,6 +292,11 @@ function AuditPanel({ gate, onChanged, version }) {
   const loadAll = useCallback(async () => {
     try {
       const res = await invoke('getAllRows');
+      // Confluence's hourly limit: the names cannot be read just now. The list on screen stays.
+      if (res?.busy) {
+        setMessage(res.error);
+        return;
+      }
       setRows(res?.rows ?? []);
       setRowsLimit(res?.limit ?? null);
       setNotListedCount(res?.notListed ?? 0);
@@ -296,25 +323,49 @@ function AuditPanel({ gate, onChanged, version }) {
 
   // Listing who holds a seat runs as the admin, in short calls from this page,
   // until the resolver reports done and hands over to the background worker.
+  // One tab drives it at a time; a tab told another one is listing only watches.
+  const listing = useRef(false);
   const listUsers = useCallback(
     async (run) => {
-      for (let i = 0; i < 200; i++) {
-        const res = await invoke('listUsers', { run });
-        await refresh();
-        if (!res?.ok) {
-          if (res?.error) setMessage(res.error);
-          return;
+      if (listing.current) return;
+      listing.current = true;
+      try {
+        for (let i = 0; i < 200; i++) {
+          const res = await invoke('listUsers', { run, tab: TAB });
+          await refresh();
+          if (!res?.ok) {
+            // Confluence could not be asked who you are just now: wait, then carry on.
+            if (res?.busy) {
+              setMessage(res.error);
+              await sleep(Math.min(3_600_000, Math.max(5_000, Number(res.waitMs) || 60_000)));
+              setMessage(null);
+              continue;
+            }
+            if (res?.error) setMessage(res.error);
+            return;
+          }
+          if (res.done || res.elsewhere) return;
+          // Confluence's hourly limit or the site's share: the status shows the
+          // wait, and the listing carries on at the time given.
+          if (res.wait) {
+            await sleep(Math.max(1_000, Number(res.wait.until) - Date.now() + 1_000));
+            continue;
+          }
+          // Confluence asked for a pause; the listing carries on afterwards.
+          if (res.retryAfter) await sleep(Math.min(60, Number(res.retryAfter) || 5) * 1000);
         }
-        if (res.done) return;
-        // Confluence asked for a pause; the listing carries on afterwards.
-        if (res.retryAfter) await sleep(Math.min(60, Number(res.retryAfter) || 5) * 1000);
+      } finally {
+        listing.current = false;
       }
     },
     [refresh]
   );
 
-  // Reopened while users were still being listed: pick the listing up again.
-  const resumeRun = running && !stale && state?.phase === 'directory' && !busy ? state.run : null;
+  // Reopened while users were still being listed: pick the listing up again,
+  // unless another tab started a listing call a moment ago.
+  const claim = state?.listing;
+  const listedElsewhere = Boolean(claim?.tab && claim.tab !== TAB && Date.now() - Number(claim.at) < LISTING_CLAIM_MS);
+  const resumeRun = running && !stale && state?.phase === 'directory' && !busy && !listedElsewhere ? state.run : null;
   useEffect(() => {
     if (!resumeRun) return;
     listUsers(resumeRun).catch(() => setMessage('Listing the users stopped. Reload the page to carry on.'));
@@ -344,6 +395,10 @@ function AuditPanel({ gate, onChanged, version }) {
   const savePrice = async () => {
     try {
       const res = await invoke('saveSettings', { seatCosts: { [PRODUCT]: price } });
+      if (res?.busy) {
+        setMessage(res.error);
+        return;
+      }
       const value = res?.settings?.seatCosts?.[PRODUCT] ?? null;
       setSavedPrice(value);
       setPrice(value ? String(value) : '');
@@ -364,6 +419,10 @@ function AuditPanel({ gate, onChanged, version }) {
   const protect = async (u, on) => {
     try {
       const res = await invoke('setProtected', { accountId: u.accountId, protected: on });
+      if (res?.busy) {
+        setMessage(res.error);
+        return;
+      }
       if (!res?.ok) throw new Error(res?.error);
       toggle(u.accountId, false);
       setRows((prev) => prev.map((r) => (r.accountId === u.accountId ? { ...r, isProtected: on } : r)));
@@ -398,7 +457,12 @@ function AuditPanel({ gate, onChanged, version }) {
   // dialog closes; a ref says so at once, where state would say so too late.
   const reclaiming = useRef(false);
 
-  /** Reclaim in small batches; read Confluence's own user count before and after. */
+  /**
+   * Reclaim in small batches; read Confluence's own user count once, before.
+   * When Confluence's hourly limit or the site's share is used up, the run
+   * ends there and everyone not done yet gets a "Not processed" line that
+   * says nothing was changed for them and when to try again.
+   */
   const runReclaim = async () => {
     if (reclaiming.current) return;
     reclaiming.current = true;
@@ -411,10 +475,16 @@ function AuditPanel({ gate, onChanged, version }) {
     const tries = {};
     const results = [];
     let before = null;
-    let after = null;
+    // Everyone still waiting in the run gets the same line, and the run ends.
+    const stopAll = (line) => {
+      results.push(...queue.splice(0).map((accountId) => ({ accountId, ok: false, notProcessed: true, error: line })));
+    };
     try {
       try {
-        before = await invoke('getSeatCount');
+        const count = await invoke('getSeatCount');
+        // The hourly limit or the share is used up: the run does not start.
+        if (count?.busy && longWait(count)) stopAll(notProcessedLine(count));
+        else if (count?.ok) before = count;
       } catch {
         /* the counts are a bonus; the reclaim does not depend on them */
       }
@@ -424,8 +494,26 @@ function AuditPanel({ gate, onChanged, version }) {
         try {
           const res = await invoke('reclaim', { accountIds: batch });
           if (!res?.ok) {
+            if (res?.busy) {
+              // Confluence could not be asked who you are just now; nothing was changed.
+              if (longWait(res)) {
+                queue.unshift(...batch);
+                stopAll(notProcessedLine(res));
+                break;
+              }
+              for (const accountId of batch) {
+                if ((tries[accountId] = (tries[accountId] ?? 0) + 1) <= 2) queue.push(accountId);
+                else results.push({ accountId, ok: false, error: res.error });
+              }
+              setProgress({ done: total - queue.length, total, waiting: true });
+              await sleep(Math.min(60_000, Math.max(1_000, Number(res.waitMs) || 5_000)));
+              continue;
+            }
             results.push(...batch.map((accountId) => ({ accountId, ok: false, error: res?.error })));
-            if (res?.unlicensed || res?.forbidden) break;
+            if (res?.unlicensed || res?.forbidden) {
+              results.push(...queue.splice(0).map((accountId) => ({ accountId, ok: false, error: res?.error })));
+              break;
+            }
             continue;
           }
           for (const r of res.results ?? []) {
@@ -433,6 +521,11 @@ function AuditPanel({ gate, onChanged, version }) {
             // person: they go back in the queue, at most twice.
             if (r.retry && (tries[r.accountId] = (tries[r.accountId] ?? 0) + 1) <= 2) queue.push(r.accountId);
             else results.push(r);
+          }
+          // The hourly limit or the share: no sleeping a minute and trying again.
+          if (res.stopped) {
+            stopAll(res.stopped.text);
+            break;
           }
           if (res.retryAfter) {
             setProgress({ done: total - queue.length, total, waiting: true });
@@ -450,14 +543,9 @@ function AuditPanel({ gate, onChanged, version }) {
           );
         }
       }
-      try {
-        after = await invoke('getSeatCount');
-      } catch {
-        /* see above */
-      }
       setProgress(null);
       setSelected(new Set());
-      setOutcome({ results: results.map((r) => ({ ...r, displayName: r.displayName ?? names[r.accountId] ?? r.accountId })), before, after });
+      setOutcome({ results: results.map((r) => ({ ...r, displayName: r.displayName ?? names[r.accountId] ?? r.accountId })), before });
       await loadAll();
       onChanged?.();
     } finally {
@@ -488,7 +576,7 @@ function AuditPanel({ gate, onChanged, version }) {
           appearance="subtle"
           onClick={() =>
             invoke('diagnose')
-              .then((res) => setManualChecks(res?.checks ?? []))
+              .then((res) => (res?.busy ? setMessage(res.error) : setManualChecks(res?.checks ?? [])))
               .catch((err) => setMessage(`Could not run the check: ${err?.message ?? 'no response'}.`))
           }
         >
@@ -499,7 +587,10 @@ function AuditPanel({ gate, onChanged, version }) {
             appearance="subtle"
             onClick={() =>
               invoke('cancelScan')
-                .then(refresh)
+                .then((res) => {
+                  if (res?.busy) setMessage(res.error);
+                  return refresh();
+                })
                 .catch(() => setMessage('Could not cancel the scan. It will stop on its own.'))
             }
           >
@@ -514,6 +605,12 @@ function AuditPanel({ gate, onChanged, version }) {
         </SectionMessage>
       )}
 
+      {busyNote && (
+        <SectionMessage appearance="warning">
+          <Text>{busyNote}</Text>
+        </SectionMessage>
+      )}
+
       {manualChecks && <PermissionChecks checks={manualChecks} title="Permission check" />}
 
       {running && !stale && (
@@ -521,13 +618,17 @@ function AuditPanel({ gate, onChanged, version }) {
           <ProgressBar ariaLabel="Scan progress" value={scan.value} isIndeterminate={scan.indeterminate} />
           <Text>
             {phaseText(state)}.{' '}
-            {state?.phase === 'directory'
-              ? 'Keep this page open for a moment while users are listed.'
-              : state?.paused
-                ? 'The scan is paused. It continues while this page is open.'
-                : state?.pauses
-                  ? 'This is a long scan. It pauses now and then and continues while this page is open, so keep the page open.'
-                  : 'You can leave this page — the scan continues.'}
+            {status?.waitText
+              ? status.waitText
+              : state?.phase === 'directory' && listedElsewhere
+                ? 'Another open page is listing the users. This page shows how it goes.'
+                : state?.phase === 'directory'
+                  ? 'Keep this page open for a moment while users are listed.'
+                  : state?.paused
+                    ? 'The scan is paused. It continues while this page is open.'
+                    : state?.pauses
+                      ? 'This is a long scan. It pauses now and then and continues while this page is open, so keep the page open.'
+                      : 'You can leave this page — the scan continues.'}
           </Text>
         </Stack>
       )}
@@ -866,19 +967,22 @@ function AuditPanel({ gate, onChanged, version }) {
 
 /** What a reclaim run did, with Confluence's own answers. */
 function Outcome({ outcome }) {
-  const { results, before, after } = outcome;
+  const { results, before } = outcome;
   const done = results.filter((r) => r.ok);
   const partial = results.filter((r) => !r.ok && r.partial);
   const unknown = results.filter((r) => !r.ok && r.unknown);
   const confirmed = [...done, ...partial].filter((r) => r.seatFreed === true);
   const stillAccess = results.filter((r) => r.seatFreed === false);
   const skipped = results.filter((r) => !r.ok && r.skipped);
-  const failed = results.filter((r) => !r.ok && !r.skipped && !r.partial && !r.unknown);
-  const countsKnown = Boolean(before?.exact && after?.exact);
+  const notProcessed = results.filter((r) => !r.ok && r.notProcessed && !r.partial);
+  const failed = results.filter((r) => !r.ok && !r.skipped && !r.partial && !r.unknown && !r.notProcessed);
+  // Confluence's count is read once, before the run; the count now is that
+  // less the seats Confluence has confirmed free since.
+  const countKnown = Boolean(before?.exact) && Number.isFinite(before?.count);
 
   return (
     <SectionMessage
-      appearance={failed.length || stillAccess.length || partial.length || unknown.length ? 'warning' : 'success'}
+      appearance={failed.length || stillAccess.length || partial.length || unknown.length || notProcessed.length ? 'warning' : 'success'}
       title={`Reclaimed seats for ${done.length} of ${results.length} ${results.length === 1 ? 'user' : 'users'}`}
     >
       <Stack space="space.100">
@@ -893,10 +997,13 @@ function Outcome({ outcome }) {
             free.
           </Text>
         )}
-        {countsKnown && (
+        {countKnown && (
           <Text>
-            Confluence now counts {after.count} {after.count === 1 ? 'account' : 'accounts'} that can use the site
-            {before.count !== after.count ? ` (was ${before.count}).` : ' (unchanged so far; it usually updates within a minute).'}
+            Confluence counted {before.count} {before.count === 1 ? 'account' : 'accounts'} that can use the site before
+            this run.
+            {confirmed.length
+              ? ` It has confirmed ${confirmed.length} ${confirmed.length === 1 ? 'seat' : 'seats'} free since, so it should now count ${before.count - confirmed.length}.`
+              : ''}
           </Text>
         )}
         {stillAccess.map((r) => (
@@ -926,6 +1033,11 @@ function Outcome({ outcome }) {
             Not done for {r.displayName ?? r.accountId}: {r.error}
           </Text>
         ))}
+        {notProcessed.map((r) => (
+          <Text key={r.accountId}>
+            Not processed for {r.displayName ?? r.accountId}: {r.error}
+          </Text>
+        ))}
         {done.length > 0 && <Text>Every change is in the History tab, where you can undo it.</Text>}
       </Stack>
     </SectionMessage>
@@ -953,6 +1065,12 @@ function HistoryPanel({ version, onChanged }) {
   const load = useCallback(async (p) => {
     try {
       const res = await invoke('getHistory', { page: p });
+      // Confluence's hourly limit: the names cannot be read just now. What is on screen stays.
+      if (res?.busy) {
+        setMessage(res.error);
+        setData((prev) => prev ?? { entries: [], busy: true });
+        return;
+      }
       setData(res);
       setPage(p);
     } catch (err) {
@@ -1001,6 +1119,8 @@ function HistoryPanel({ version, onChanged }) {
       )}
       {!data ? (
         <Spinner />
+      ) : data.busy ? (
+        <Button onClick={() => load(page)}>Try again</Button>
       ) : entries.length === 0 ? (
         <Text>Nothing reclaimed yet.</Text>
       ) : (
@@ -1037,6 +1157,9 @@ function HistoryPanel({ version, onChanged }) {
                       {e.status !== 'restored' && e.seatFreed === true && <Text size="small">Confluence confirmed the seat is free</Text>}
                       {e.status !== 'restored' && e.seatFreed === false && (
                         <Text size="small">Confluence still reported access when last checked; it is asked again each time History opens</Text>
+                      )}
+                      {e.status !== 'restored' && e.seatFreed === null && e.seatRecheck && (
+                        <Text size="small">Confluence's hourly limit held back the check that the seat is free; it is asked again when History opens</Text>
                       )}
                       {e.status === 'restored' && (
                         <Text size="small">
@@ -1088,16 +1211,19 @@ const App = () => {
   const bump = () => setVersion((v) => v + 1);
   const [access, setAccess] = useState(null);
 
+  // One cheap call up front tells us whether this person may use the app.
+  const askAccess = useCallback(() => {
+    invoke('getStatus')
+      .then(setAccess)
+      .catch(() => setAccess({}));
+  }, []);
   useEffect(() => {
     view
       .getContext()
       .then(setCtx)
       .catch(() => setCtx({}));
-    // One cheap call up front tells us whether this person may use the app.
-    invoke('getStatus')
-      .then(setAccess)
-      .catch(() => setAccess({}));
-  }, []);
+    askAccess();
+  }, [askAccess]);
 
   const gate = licenseGate(ctx?.license, ctx?.environmentType);
   const trialEnds =
@@ -1109,6 +1235,21 @@ const App = () => {
     return (
       <SectionMessage appearance="error" title="Access denied">
         <Text>{access.error}</Text>
+      </SectionMessage>
+    );
+  }
+
+  // Confluence could not be asked who you are just now (its hourly limit, or
+  // a short "slow down"). That is not a refusal: try again later.
+  if (access?.busy) {
+    return (
+      <SectionMessage appearance="warning" title="Seat Reclaim cannot ask Confluence just now">
+        <Stack space="space.100">
+          <Text>{access.error}</Text>
+          <Box>
+            <Button onClick={askAccess}>Try again</Button>
+          </Box>
+        </Stack>
       </SectionMessage>
     );
   }

@@ -13,9 +13,9 @@ for Jira. See `src/lib/confluence.js` and `src/lib/reclaim.js`.
 Confluence has no application-role API, but its group list can be filtered by the global
 permission a group holds: `GET /wiki/rest/api/group?accessType=user|admin|site-admin`.
 Members of any of those groups hold a seat. The app reads that list as the admin at scan
-time and again at reclaim time, removes the user from the non-admin groups, and then asks
-Confluence whether the account can still use the site, so it reports what Confluence says
-rather than what it hoped.
+time and again at reclaim time (once every five minutes while a reclaim run goes on),
+removes the user from the non-admin groups, and then asks Confluence whether the account can
+still use the site, so it reports what Confluence says rather than what it hoped.
 
 After each reclaim the app asks the site's user directory
 (`GET /wiki/rest/api/search/user?cql=type=user and user.accountid=...&expand=operations`,
@@ -94,6 +94,14 @@ closed. The newest 500 IDs are in `log:index`; older ones move, 250 at a time, t
 holds fewer than 250. Entries and report rows written by earlier versions are read as they
 are.
 
+Three more records hold no account ID:
+
+| Key | What it holds |
+| --- | --- |
+| `hourly-limit:spent` | Points this site spent on Confluence in the current clock hour, by kind of work, and until when Confluence said its pool is used up. No personal data. Kept two hours. |
+| `hourly-limit:admin:<hash>` | A passed administrator check, for two minutes. The key is a hash; the account ID is not stored. |
+| `reclaim:groups` | The groups that grant Confluence (IDs, names, admin or not), as a reclaim read them, for five minutes. |
+
 ## Personal data reporting
 
 Atlassian asks every app that keeps account IDs to report them, so it can say which
@@ -121,9 +129,12 @@ report is done in one run.
 
 History's index (`log:index`, `log:index:{n}`, `log:index:meta`: entry IDs and counts only),
 `action:started` (when a reclaim, an undo, History's re-check or a protect last started, a
-time only), `settings` (the seat price, the day the review request was closed) and the queue
-events (a run ID and a number) hold no account ID. `test/personal-data.test.js` checks this
-list against every key `src/lib/store.js` defines.
+time only), `settings` (the seat price, the day the review request was closed), the queue
+events (a run ID and a number), `hourly-limit:spent`, `hourly-limit:admin:<hash>` and
+`reclaim:groups` hold no account ID, and the report does not walk them. A scan that stops
+part way through a person keeps that person's place under a hash of the account ID
+(`verifyPartial` in `scan:state`), not the ID. `test/personal-data.test.js` checks this list
+against every key `src/lib/store.js` defines.
 
 **What is erased for a closed account.**
 
@@ -179,6 +190,75 @@ the Forge queue. Each slice works for up to 220 seconds (the function is allowed
 then queues the next. Forge stops a chain after 1,000 queued events. If a push is refused,
 for that or any other reason, the scan is marked paused with its cursor saved, and the
 page's status poll queues the next slice. A paused scan continues while the page is open.
+
+A large site also needs more than one hour of Confluence's allowance; see below. The user
+listing then waits with the page open, and the rest of the scan waits on its own.
+
+## Confluence's hourly limit
+
+Atlassian gives the app 65,000 points an hour for all customer sites together. A request
+costs 1 point, plus 1 for each page or other item it returns, plus 2 for each user or group;
+a group change costs 1. When the pool is used up, Confluence refuses every request (429) until
+the next full hour (UTC). The app tells that refusal apart from a short "slow down" 429
+(`src/lib/hourly-limit.js`, copied from the shared kit, and `src/lib/limit.js`).
+
+**This site's share.** Per clock hour, at most 20,000 points for scans and reclaim runs and
+24,000 for everything together, so three sites can scan in the same hour. The page's own reads
+(names, History, the permission check) are counted but never refused for the share. Undo is
+never held back by the share.
+
+**What a scan reads** (sums from the code, not measurements; 90-day period, 30% of users
+inactive, each user in 3 groups):
+
+| | 100 users, 1,000 pages | 1,000 users, 20,000 pages | 10,000 users, 200,000 pages |
+| --- | --- | --- | --- |
+| Listing the users (4 points a person: the search, then the profiles) | 400 | 4,000 | 40,300 |
+| Activity sweep (51 points a page of 50 items) | about 200 | about 1,500 | up to 20,400 |
+| Per-user check and groups of the people left | about 450 | about 3,300 | about 13,000 |
+| One scan | about 1,100 | about 9,000 | about 74,000 |
+
+The sweep stops once its last 3 pages proved fewer than 10 new licensed people a page, or
+once everyone listed has been seen: past that, checking the rest one by one costs less. The
+list is the same either way, because everyone the sweep did not prove active is checked one by
+one. A site where new people keep turning up reads the sweep up to its 400-page ceiling, as
+before. A page or blog post's version list is read once per slice, for every window and every
+person who worked on it.
+
+**What a reclaim run reads** (10% of users): about 16 points a person (the activity check,
+their groups, the admin look-up, the leave, the check that the seat is free), 15 for the
+administrator check of each batch of three, the groups that grant Confluence once every five
+minutes, and Confluence's user count once, before the run: about 430 points for 10 people on a
+100-user site, 4,100 for 100 people on a 1,000-user site, and 21,000 for 1,000 people on a
+10,000-user site. On a site with more than 3,000 accounts the count is not read (it would only
+be partial). The count after the run is the count before less the seats Confluence confirmed
+free.
+
+**How long a large site takes.** A 10,000-user scan needs about four clock hours of this
+site's share; listing its users alone needs about two, with the page open. A reclaim run does
+about 900 people an hour.
+
+**What the admin sees while it waits.** The scan's status says "Confluence's hourly limit for
+this app is used up. The scan carries on by itself in about N minutes; nothing is lost and you
+can leave this page." (or that the site has read as much as it may in one hour). The listing
+says the same but carries on only while the page is open. A waiting scan is never shown as
+stuck, Restart is not offered for it, and it never starts again from zero: it saves its
+place, and a queue event every 15 minutes at most looks again, without reading anything, until
+the time has passed. A screen that cannot read just now says "Confluence's hourly limit for
+this app is used up. Try again in about N minutes." A 429 on the administrator check is never
+"Access denied". The status poll runs every 15 seconds and reads storage only; a passed
+administrator check is remembered for two minutes for reads, and asked again for anything
+that changes something.
+
+**A reclaim run at the limit.** Before each person the run needs room in the share for the
+whole person, and before their first leave room for every leave and the checks after it. When
+the limit or the share is reached, the run stops: everyone not done gets "Not processed for
+<name>: Confluence's hourly limit for this app is used up, so nothing was changed for this
+person. Try again in about N minutes." A 429 on the groups that grant Confluence stops the
+batch with nobody changed. When Confluence has said its pool is nearly used up, a person with
+two or more groups to leave is not started. Only a refusal between two leaves of one person can
+leave them half done, and History records that as partly reclaimed, with Undo. A seat the limit
+kept the app from confirming is asked again the next time History opens, however much later.
+A failed read never causes a removal.
 
 ## Commands
 

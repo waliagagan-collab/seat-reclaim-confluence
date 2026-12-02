@@ -12,10 +12,36 @@ export const STALE_AFTER_MS = 20 * 60 * 1000;
 export const normaliseDays = (value) =>
   ALLOWED_DAYS.includes(Number(value)) ? Number(value) : DEFAULT_DAYS;
 
-/** A running scan whose cursor has not moved in a long time is stuck. */
+/**
+ * A running scan whose cursor has not moved in a long time is stuck. One that
+ * waits for Confluence's hourly limit or the site's share (`wait`) is not: it
+ * carries on at `wait.until`, and only counts as stuck if it has still not
+ * moved 20 minutes after that.
+ */
 export const isStale = (state, at = Date.now()) =>
   state?.status === 'running' &&
+  !(state.wait && Number(state.wait.until) + STALE_AFTER_MS > at) &&
   at - Date.parse(state.updatedAt ?? state.startedAt ?? 0) > STALE_AFTER_MS;
+
+/**
+ * The activity sweep stops once it no longer pays for itself. A page of the
+ * sweep costs 51 points (50 items and the request). Proving one person active
+ * with the per-user check costs from 2 points (something they created) to
+ * about 30 (a search of what they edited), so a page that proves fewer than
+ * about 10 new people costs more than checking them one by one. Over the last
+ * SWEEP_LOOKBACK_PAGES pages, fewer than SWEEP_NEW_PER_PAGE new licensed
+ * people a page ends the sweep. The list stays the same: the per-user check
+ * runs for everyone the sweep did not prove active, as it does after the
+ * 400-page ceiling.
+ */
+export const SWEEP_LOOKBACK_PAGES = 3;
+export const SWEEP_NEW_PER_PAGE = 10;
+
+/** Pure: given how many new licensed people each sweep page proved active, newest last, is another page worth it? */
+export const sweepPaysOff = (recent) =>
+  !Array.isArray(recent) ||
+  recent.length < SWEEP_LOOKBACK_PAGES ||
+  recent.slice(-SWEEP_LOOKBACK_PAGES).reduce((sum, n) => sum + (Number(n) || 0), 0) >= SWEEP_LOOKBACK_PAGES * SWEEP_NEW_PER_PAGE;
 
 /**
  * Paid-app gate. Licensing only applies to PRODUCTION installs — development

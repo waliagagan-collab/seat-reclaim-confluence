@@ -80,7 +80,9 @@ async function refreshCount() {
 /** Every row through the resolver, as the download writes it. */
 export async function loadTable() {
   const res = await invoke('getAllRows');
+  // Refused, or Confluence's hourly limit: no download rather than an empty one.
   if (res?.forbidden) throw new Error(res.error);
+  if (res?.busy) throw new Error(String(res.error ?? '').replace(/\.$/, ''));
   const rows = res?.rows ?? [];
   const capped = res?.limit && rows.length >= res.limit ? ` (capped at ${res.limit})` : '';
   return { table: tableOf(rows), count: rows.length, capped, note: notListedNote(res?.notListed) };
